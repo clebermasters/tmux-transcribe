@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-transcribe"
+PID_FILE="$STATE_DIR/rec.pid"
+AUDIO_FILE="$STATE_DIR/input.wav"
+TEXT_FILE="$STATE_DIR/transcript.txt"
+RECORDER_LOG="$STATE_DIR/recorder.log"
+
+mkdir -p "$STATE_DIR"
+
+tmux_option() {
+  local option="$1"
+  local default="$2"
+  local value
+
+  value="$(tmux show-option -gqv "$option" 2>/dev/null || true)"
+  if [ -z "$value" ]; then
+    echo "$default"
+  else
+    echo "$value"
+  fi
+}
+
+notify() {
+  tmux display-message "tmux-transcribe: $*"
+}
+
+start_recording() {
+  local configured pid
+
+  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    notify "already recording; press binding again to stop"
+    return
+  fi
+
+  rm -f "$AUDIO_FILE" "$TEXT_FILE" "$RECORDER_LOG"
+
+  configured="$(tmux_option "@transcribe-record-command" "")"
+  if [ -n "$configured" ]; then
+    bash -c "exec $configured" >"$RECORDER_LOG" 2>&1 &
+  elif command -v rec >/dev/null 2>&1; then
+    rec -q -r 16000 -c 1 "$AUDIO_FILE" >"$RECORDER_LOG" 2>&1 &
+  elif command -v sox >/dev/null 2>&1; then
+    sox -q -d -r 16000 -c 1 "$AUDIO_FILE" >"$RECORDER_LOG" 2>&1 &
+  else
+    notify "missing recorder; install sox (rec)"
+    exit 1
+  fi
+
+  pid="$!"
+  sleep 0.2
+  if ! kill -0 "$pid" 2>/dev/null; then
+    notify "recorder failed; see $RECORDER_LOG"
+    return 1
+  fi
+
+  echo "$pid" >"$PID_FILE"
+  notify "recording started; press binding again to transcribe"
+}
+
+stop_recording() {
+  local pid
+
+  if [ ! -f "$PID_FILE" ] || ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    notify "not recording"
+    return 1
+  fi
+
+  pid="$(cat "$PID_FILE")"
+  kill -INT "$pid" 2>/dev/null || true
+
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 0.5
+  fi
+
+  rm -f "$PID_FILE"
+}
+
+wait_for_audio_file() {
+  local last_size size
+
+  last_size=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -s "$AUDIO_FILE" ]; then
+      size="$(wc -c <"$AUDIO_FILE")"
+      if [ "$size" -gt 44 ] && [ "$size" = "$last_size" ]; then
+        return 0
+      fi
+      last_size="$size"
+    fi
+    sleep 0.2
+  done
+
+  return 1
+}
+
+paste_text() {
+  local text="$1"
+  local submit
+
+  submit="$(tmux_option "@transcribe-submit" "off")"
+  tmux set-buffer "$text"
+  tmux paste-buffer
+
+  if [ "$submit" = "on" ] || [ "$submit" = "true" ] || [ "$submit" = "1" ]; then
+    tmux send-keys Enter
+  fi
+}
+
+transcribe_and_paste() {
+  local err_file text
+
+  if ! wait_for_audio_file; then
+    notify "no audio captured"
+    return 1
+  fi
+
+  notify "transcribing..."
+  err_file="$STATE_DIR/error.log"
+  if ! text="$("$PLUGIN_DIR/scripts/transcribe-openai.sh" "$AUDIO_FILE" 2>"$err_file")"; then
+    notify "transcription failed; see $err_file"
+    return 1
+  fi
+
+  printf '%s\n' "$text" >"$TEXT_FILE"
+  paste_text "$text"
+  notify "transcription inserted"
+}
+
+case "${1:-toggle}" in
+  start)
+    start_recording
+    ;;
+  stop)
+    stop_recording && transcribe_and_paste
+    ;;
+  toggle)
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      stop_recording && transcribe_and_paste
+    else
+      start_recording
+    fi
+    ;;
+  *)
+    echo "usage: tmux-transcribe [start|stop|toggle]" >&2
+    exit 2
+    ;;
+esac
